@@ -1,0 +1,11 @@
+.env
+.env.*
+.bot-config.*
+__pycache__/
+*.py[cod]
+*.sqlite3*
+*.db
+*.db-*
+*.pem
+*.key
+.venv/
