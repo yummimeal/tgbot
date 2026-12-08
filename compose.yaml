@@ -1,0 +1,16 @@
+name: work-task-bot
+services:
+  bot:
+    build: .
+    env_file: ./.env
+    environment:
+      STATE_DIRECTORY: /var/lib/work-task-bot
+    volumes:
+      - bot-data:/var/lib/work-task-bot
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+volumes:
+  bot-data:
