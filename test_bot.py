@@ -1,5 +1,6 @@
 """Offline acceptance checks. No token, network or time-based waiting needed."""
 import hashlib
+import json
 import os
 import tempfile
 import unittest
@@ -382,6 +383,92 @@ class Checks(unittest.TestCase):
         self.chat(3,"comment:999",True)
         self.chat(3,"Чужая задача")
         self.assertFalse(self.db.execute("SELECT 1 FROM outbox WHERE body LIKE 'Комментарий от %'").fetchone())
+
+    def test_delete_requires_manager_and_live_confirmation(self):
+        self.team()
+        self.make_task()
+        for uid in (1, 2):
+            self.chat(uid, "/task_1")
+            markup = self.db.execute("SELECT markup FROM outbox WHERE uid=? ORDER BY id DESC LIMIT 1",
+                                     (uid,)).fetchone()[0]
+            actions = [b["callback_data"] for row in json.loads(markup)["inline_keyboard"] for b in row]
+            self.assertEqual("delete:1" in actions, uid == 1)
+        self.chat(2, "delete:1", True)
+        self.assertFalse(self.app.draft(2))
+        self.chat(1, "delete:1", True)
+        key = self.app.draft(1)["key"]
+        self.chat(2, "delete_ok:" + key, True)
+        self.chat(1, "no:" + key, True)
+        self.chat(1, "delete_ok:" + key, True)
+        self.assertIsNotNone(self.app.assignment(1, 2))
+        self.chat(1, "delete:1", True)
+        self.chat(1, "delete_ok:" + self.app.draft(1)["key"], True)
+        self.assertFalse(self.db.execute("SELECT 1 FROM tasks").fetchone())
+        self.db.close()
+        self.open_db()
+        self.make_task()
+        self.chat(2, "s:1:2", True)
+        self.chat(1, "delete:1", True)
+        self.assertFalse(self.app.draft(1))
+        self.assertEqual(self.app.assignment(2, 2)["status"], 0)
+
+    def test_second_manager_deletes_once_and_cancels_pending_delivery(self):
+        self.team()
+        self.chat(4, self.second_link("@Guest"))
+        self.make_task()
+        deliver(self.app, self.api)
+        self.sent.clear()
+        self.db.execute("DELETE FROM outbox")
+        self.set_time("2026-12-07 21:00")
+        self.chat(2, "s:1:1", True)
+        self.chat(3, "comment:1", True)
+        self.chat(1, "/tasks")
+        self.chat(1, "delete:1", True)
+        first = self.app.draft(1)["key"]
+        self.chat(4, "delete:1", True)
+        second = self.app.draft(4)["key"]
+        self.chat(4, "delete_ok:" + second, True)
+        self.assertFalse(self.app.draft(3))
+        self.assertFalse(self.db.execute("SELECT 1 FROM outbox WHERE task_id=1").fetchone())
+        send_queue(self.app, self.api)
+        self.assertEqual([m["chat_id"] for m in self.sent], [4])
+        self.assertIn("удалена", self.sent[0]["text"])
+        self.chat(1, "delete_ok:" + first, True)
+        self.chat(4, "delete_ok:" + second, True)
+        self.sent.clear()
+        self.set_time("2026-12-11 12:00")
+        deliver(self.app, self.api)
+        self.assertFalse(self.sent)
+        send_queue(self.app, self.api)
+        notices = [m["chat_id"] for m in self.sent if "удалил задачу №1" in m["text"]]
+        self.assertEqual(sorted(notices), [1, 2, 3])
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM staff").fetchone()[0], 2)
+        self.assertFalse(self.db.execute("SELECT 1 FROM outbox WHERE body LIKE '%отчёт по продажам%'").fetchone())
+
+    def test_delete_archived_assignments_preserves_other_tasks(self):
+        self.team()
+        self.make_task()
+        self.chat(1, "release:1:2", True)
+        self.chat(1, "release_ok:" + self.app.draft(1)["key"], True)
+        self.chat(1, "/remove @boris")
+        self.chat(1, "rm:" + self.app.draft(1)["key"], True)
+        self.chat(1, "/new")
+        self.chat(1, "@alice")
+        self.chat(1, "Второе поручение")
+        key = self.app.draft(1)["key"]
+        self.chat(1, "p:" + key + ":1", True)
+        self.chat(1, "12.12.2026 15:00")
+        self.chat(1, "ok:" + key, True)
+        self.chat(1, "delete:1", True)
+        self.chat(1, "delete_ok:" + self.app.draft(1)["key"], True)
+        self.assertIsNotNone(self.app.assignment(2, 2))
+        self.assertFalse(self.db.execute("SELECT 1 FROM former_assignments").fetchone())
+        self.assertFalse(self.db.execute("SELECT 1 FROM task_releases").fetchone())
+        self.assertFalse(self.db.execute("PRAGMA foreign_key_check").fetchall())
+        self.chat(1, "/tasks")
+        listing = self.db.execute("SELECT body FROM outbox ORDER BY id DESC LIMIT 1").fetchone()[0]
+        self.assertIn("/task_2", listing)
+        self.assertNotIn("/task_1", listing)
 
     def test_polling_entry_point_with_fake_telegram(self):
         from bot import run

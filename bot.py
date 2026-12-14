@@ -41,9 +41,22 @@ def connect(path):
         CREATE TABLE IF NOT EXISTS task_releases(task INTEGER REFERENCES tasks(id), uid INTEGER NOT NULL,
             label TEXT NOT NULL, status INTEGER NOT NULL, PRIMARY KEY(task,uid));
         CREATE TABLE IF NOT EXISTS outbox(id INTEGER PRIMARY KEY, uid INTEGER NOT NULL, body TEXT NOT NULL,
-            markup TEXT, auto INTEGER NOT NULL, retry INTEGER DEFAULT 0);
+            markup TEXT, auto INTEGER NOT NULL, retry INTEGER DEFAULT 0, task_id INTEGER);
         CREATE INDEX IF NOT EXISTS outbox_by_user ON outbox(uid,id);
     """)
+    if "task_id" not in {row["name"] for row in db.execute("PRAGMA table_info(outbox)")}:
+        # Older releases queued notifications without a separate task identifier.
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("ALTER TABLE outbox ADD COLUMN task_id INTEGER")
+            for row in db.execute("SELECT id,body FROM outbox").fetchall():
+                match = re.search(
+                    r"^(?:Новая задача|Задача|Карточка|Комментарий к задаче|Руководитель снял вас с задачи) №([0-9]{1,15})\b"
+                    r"|^[^\n]* · /task_([0-9]{1,15})\b|^[^\n]*\nЗадача №([0-9]{1,15})\n"
+                    r"|^Снять [^\n]* с задачи №([0-9]{1,15})\?",
+                    row["body"])
+                if match:
+                    db.execute("UPDATE outbox SET task_id=? WHERE id=?", (match[match.lastindex], row["id"]))
     return db
 
 
@@ -60,9 +73,9 @@ def keyboard(rows):
     return {"inline_keyboard": [[{"text": label, "callback_data": data} for label, data in row] for row in rows]}
 
 
-def queue(db, uid, body, markup=None, auto=False):
-    db.execute("INSERT INTO outbox(uid,body,markup,auto) VALUES(?,?,?,?)",
-               (uid, body, json.dumps(markup) if markup else None, auto))
+def queue(db, uid, body, markup=None, auto=False, *, task_id=None):
+    db.execute("INSERT INTO outbox(uid,body,markup,auto,task_id) VALUES(?,?,?,?,?)",
+               (uid, body, json.dumps(markup) if markup else None, auto, task_id))
 
 
 def at(dt, hour, minute=0):
@@ -138,10 +151,10 @@ class Desk:
         deputy = int(setting(self.db, "second_manager", "0"))
         return tuple(i for i in (self.manager, deputy) if i)
 
-    def notify_managers(self, message, skip=None, *, markup=None, work_hours_only=True):
+    def notify_managers(self, message, skip=None, *, markup=None, work_hours_only=True, task_id=None):
         for manager in self.managers:
             if manager != skip:
-                queue(self.db, manager, message, markup, auto=work_hours_only)
+                queue(self.db, manager, message, markup, auto=work_hours_only, task_id=task_id)
 
     def manage_second(self, uid):
         deputy = int(setting(self.db, "second_manager", "0"))
@@ -247,14 +260,14 @@ class Desk:
         if text is None:
             self.draft(uid, {"step":"comment", "task":task})
             return queue(self.db, uid, f"Комментарий к задаче №{task}. Напишите руководителю одним сообщением "
-                         "(до 1500 символов). Для отмены отправьте /cancel.")
+                         "(до 1500 символов). Для отмены отправьте /cancel.", task_id=task)
         if not 1 <= len(text) <= 1500:
-            return queue(self.db, uid, "Введите текст комментария длиной от 1 до 1500 символов или отправьте /cancel.")
+            return queue(self.db, uid, "Введите текст комментария длиной от 1 до 1500 символов или отправьте /cancel.", task_id=task)
         self.reset(uid)
         self.notify_managers(f"Комментарий от {person(row)} · /task_{task}\n{self.card(row)}\n\n{text}",
                              markup=keyboard([[("Снять с задачи", f"release:{task}:{uid}")]]),
-                             work_hours_only=False)
-        queue(self.db, uid, f"Комментарий к задаче №{task} принят для отправки руководителям.")
+                             work_hours_only=False, task_id=task)
+        queue(self.db, uid, f"Комментарий к задаче №{task} принят для отправки руководителям.", task_id=task)
 
     def prepare_release(self, manager, task, employee):
         row = self.assignment(task, employee)
@@ -263,7 +276,7 @@ class Desk:
         key = secrets.token_hex(8)
         self.draft(manager, {"step":"release_confirm", "key":key, "task":task, "employee":employee})
         queue(self.db, manager, f"Снять {person(row)} с задачи №{task}?\n{row['body']}",
-              keyboard([[("Да, снять", "release_ok:"+key), ("Отмена", "no:"+key)]]))
+              keyboard([[("Да, снять", "release_ok:"+key), ("Отмена", "no:"+key)]]), task_id=task)
 
     def release(self, manager, d):
         task, employee = d["task"], d["employee"]
@@ -275,13 +288,52 @@ class Desk:
                         (task, employee, person(row), row["status"]))
         self.db.execute("DELETE FROM assignments WHERE task=? AND uid=?", (task, employee))
         # Existing cards can still be opened from chat history. Actions recheck the assignment.
-        queue(self.db, employee, f"Руководитель снял вас с задачи №{task}.")
+        queue(self.db, employee, f"Руководитель снял вас с задачи №{task}.", task_id=task)
         message = f"{person(row)} снят с задачи №{task} · /task_{task}."
         if not self.db.execute("SELECT 1 FROM assignments WHERE task=?", (task,)).fetchone():
             message += " У задачи больше нет действующих исполнителей."
-        queue(self.db, manager, message)
-        self.notify_managers(message, skip=manager)
+        queue(self.db, manager, message, task_id=task)
+        self.notify_managers(message, skip=manager, task_id=task)
 
+    def prepare_delete(self, uid, task):
+        row = self.db.execute("SELECT id AS task,* FROM tasks WHERE id=?", (task,)).fetchone()
+        if not row:
+            return queue(self.db, uid, "Задача уже удалена или недоступна.")
+        key = secrets.token_hex(8)
+        self.draft(uid, {"step": "delete_confirm", "key": key, "task": task})
+        prompt = (f"{self.card(row)}\n\nУдалить задачу у всех участников? "
+                  "Напоминания прекратятся. Отменить удаление будет нельзя.")
+        buttons = keyboard([[("Да, удалить", "delete_ok:" + key), ("Отмена", "no:" + key)]])
+        queue(self.db, uid, prompt, buttons, task_id=task)
+
+    def delete_task(self, uid, task):
+        db = self.db
+        self.reset(uid)
+        if not db.execute("SELECT 1 FROM tasks WHERE id=?", (task,)).fetchone():
+            return queue(db, uid, "Задача уже удалена.")
+        recipients = {row[0] for row in db.execute(
+            "SELECT uid FROM assignments WHERE task=? AND announced=1", (task,))}
+        recipients.update(self.managers)
+        recipients.discard(uid)
+
+        # SQLite can reuse a deleted rowid. Old Telegram buttons must never affect a new task.
+        if task > int(setting(db, "last_deleted_task", 0)):
+            put(db, "last_deleted_task", task)
+        db.execute("DELETE FROM outbox WHERE task_id=?", (task,))
+        db.execute("""DELETE FROM outbox WHERE body LIKE 'Задачи · нажмите номер для подробностей%'
+                      AND instr(body, ?) > 0""", (f"\n/task_{task} · ",))
+        db.execute("DELETE FROM assignments WHERE task=?", (task,))
+        db.execute("DELETE FROM former_assignments WHERE task=?", (task,))
+        db.execute("DELETE FROM task_releases WHERE task=?", (task,))
+        db.execute("DELETE FROM settings WHERE k GLOB ?", (f"late:{task}:*",))
+        db.execute("DELETE FROM tasks WHERE id=?", (task,))
+        for draft in db.execute("SELECT uid,body FROM drafts").fetchall():
+            if json.loads(draft["body"]).get("task") == task:
+                self.reset(draft["uid"])
+
+        queue(db, uid, f"Задача №{task} удалена. Остальные задачи — /tasks.")
+        for recipient in recipients:
+            queue(db, recipient, f"Руководитель удалил задачу №{task}.", auto=True)
 
     def detail(self, uid, task):
         rows = self.db.execute(JOIN + " WHERE a.task=? AND (? OR a.uid=?) ORDER BY s.name",
@@ -298,12 +350,13 @@ class Desk:
             actions = [[(f"Снять с задачи: {person(r)}", f'release:{task}:{r["uid"]}')] for r in rows]
             if any(r["uid"] == uid for r in rows):
                 actions.append([("Отправить комментарий", f"comment:{task}")])
-            queue(self.db, uid, self.card(task_row) + "\n\n" + "\n".join(lines), keyboard(actions) if actions else None)
+            actions.append([("Удалить задачу", f"delete:{task}")])
+            queue(self.db, uid, self.card(task_row) + "\n\n" + "\n".join(lines), keyboard(actions), task_id=task)
         else:
             if not rows:
                 return queue(self.db, uid, "Задача недоступна.")
             r = rows[0]
-            queue(self.db, uid, self.card(r) + "\n\nВаш статус: " + STATUS[r["status"]], self.buttons(task))
+            queue(self.db, uid, self.card(r) + "\n\nВаш статус: " + STATUS[r["status"]], self.buttons(task), task_id=task)
 
     def status(self, uid, task, value):
         r = self.db.execute(JOIN + " WHERE a.task=? AND a.uid=?", (task, uid)).fetchone()
@@ -314,8 +367,8 @@ class Desk:
             left = self.db.execute("SELECT count(*) FROM assignments WHERE task=? AND status<>2", (task,)).fetchone()[0]
             note = "\nВсе исполнители завершили задачу." if left == 0 else ""
             self.notify_managers(f'{self.date(self.now().timestamp())} · {person(r)}\n'
-                  f'{self.card(r)}\n\n{STATUS[r["status"]]} → {STATUS[value]}' + note)
-        queue(self.db, uid, f"Задача №{task} · ваш статус: {STATUS[value]}.", self.buttons(task))
+                  f'{self.card(r)}\n\n{STATUS[r["status"]]} → {STATUS[value]}' + note, task_id=task)
+        queue(self.db, uid, f"Задача №{task} · ваш статус: {STATUS[value]}.", self.buttons(task), task_id=task)
 
     def new(self, uid):
         if not self.db.execute("SELECT 1 FROM staff LIMIT 1").fetchone():
@@ -444,14 +497,16 @@ class Desk:
             d["step"] = "deadline"
             self.draft(uid, d)
             return queue(self.db, uid, "Срок уже наступил. Введите новый срок.")
-        task = self.db.execute("INSERT INTO tasks(body,priority,deadline,created) VALUES(?,?,?,?)",
-                               (d["body"], d["priority"], d["deadline"], now)).lastrowid
+        last_deleted = int(setting(self.db, "last_deleted_task", 0))
+        task = self.db.execute("""INSERT INTO tasks(id,body,priority,deadline,created)
+                                  SELECT MAX(COALESCE(MAX(id),0),?) + 1, ?,?,?,? FROM tasks""",
+                               (last_deleted, d["body"], d["priority"], d["deadline"], now)).lastrowid
         self.db.executemany("INSERT INTO assignments(task,uid) VALUES(?,?)", [(task,i) for i in d["people"]])
         self.reset(uid)
         self.notify_managers(f'Новая задача №{task} · /task_{task}\n{d["body"]}\nКому: {", ".join(names)}'
-                             f'\nПриоритет: {PRIORITIES[d["priority"]]}\nСрок: {self.date(d["deadline"])}', skip=uid, work_hours_only=False)
+                             f'\nПриоритет: {PRIORITIES[d["priority"]]}\nСрок: {self.date(d["deadline"])}', skip=uid, work_hours_only=False, task_id=task)
         queue(self.db, uid, f'Задача №{task} поставлена. Исполнителей: {len(d["people"])}. '
-              f'Статусы: /task_{task}')
+              f'Статусы: /task_{task}', task_id=task)
 
     def handle(self, update):
         cb = update.get("callback_query", {})
@@ -516,6 +571,8 @@ class Desk:
             return self.status(uid, int(task), int(value))
         if not is_manager:
             return self.menu(uid)
+        if re.fullmatch(r"delete:\d{1,15}", data):
+            return self.prepare_delete(uid, int(data.split(":")[1]))
         if re.fullmatch(r"release:\d{1,15}:\d{1,18}", data):
             _, task, employee = data.split(":")
             return self.prepare_release(uid, int(task), int(employee))
@@ -558,6 +615,11 @@ class Desk:
                     return queue(db, uid, "Права второго руководителя сняты.")
                 if d.get("step") == "confirm" and bits[0] == "ok":
                     return self.confirm(uid, d)
+                if d.get("step") == "delete_confirm" and bits[0] == "delete_ok":
+                    return self.delete_task(uid, d["task"])
+                if d.get("step") == "delete_confirm" and bits[0] == "no":
+                    self.reset(uid)
+                    return queue(db, uid, "Удаление отменено.")
                 if d.get("step") == "release_confirm" and bits[0] == "release_ok":
                     return self.release(uid, d)
                 if d.get("step") == "remove_confirm" and bits[0] == "rm":
@@ -647,7 +709,7 @@ def deliver(app, api):
             key = f'late:{r["task"]}:{r["uid"]}'
             with db:
                 if not setting(db,key):
-                    app.notify_managers(f'Срок прошёл · {person(r)}\n{app.card(r)}\nСтатус: {STATUS[r["status"]]}')
+                    app.notify_managers(f'Срок прошёл · {person(r)}\n{app.card(r)}\nСтатус: {STATUS[r["status"]]}', task_id=r["task"])
                     put(db,key,"1")
         if r["retry"] > clock:
             continue
@@ -664,7 +726,7 @@ def deliver(app, api):
                            (clock + delay(error), r["task"], r["uid"]))
                 if error.code in (400,403) and not r["retry"]:
                     app.notify_managers(f'Карточка №{r["task"]} не доставлена сотруднику {person(r)}. '
-                          'Попросите открыть чат, разблокировать бота и нажать /start. Бот повторит отправку.')
+                          'Попросите открыть чат, разблокировать бота и нажать /start. Бот повторит отправку.', task_id=r["task"])
             if error.code == 429:
                 raise
             continue
